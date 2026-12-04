@@ -52,7 +52,7 @@ python3 scripts/demo_flow.py http://127.0.0.1:8000
 ```
 
 脚本用时间戳+随机后缀生成当次专用纸号/学号，可对同一个库反复运行；它会按真实业务
-顺序走完全部关键规则并对 35 个不变量逐条断言，失败即以非零码退出。
+顺序走完全部关键规则并对 43 个不变量逐条断言，失败即以非零码退出。
 
 也可以直接在 `/docs` 按下面的顺序手工演示：
 
@@ -69,6 +69,47 @@ python3 scripts/demo_flow.py http://127.0.0.1:8000
 | 9 | `POST /batches`（W02，李四 + **新纸号** `P-...-N02`，逐人一条） | 201 → 报印成 → `issued` |
 | 10 | `GET /papers/P-...-002` / `P-...-N02` | 对比：旧纸「已报实物但作废」，新纸「有效」 |
 | 11 | `GET /papers/{任意纸号}/events`、`GET /ledger` | 可还原 登记→撤批入账→作废→迟报 的流水顺序 |
+| 12 | `POST /windows/{code}/close`（演示脚本第 12 节） | 两个在办批次一次撤完；已签发证保留；停办窗口登记被拒；重复停办幂等 |
+
+### 停办失败时的响应（可直接在 `/docs` 观察）
+
+`POST /windows/{code}/close` 成功时返回：
+
+```json
+{
+  "window_status": "closed",
+  "window_status_label": "停办",
+  "can_issue_certificates": false,
+  "already_closed": false,
+  "resumed_from_incomplete_close": false,
+  "cancelled_batch_count": 2,
+  "cancelled_batches": [ ... ]
+}
+```
+
+任一批次撤批写入失败时，整个事务回退，HTTP 500：
+
+```json
+{
+  "error": {
+    "code": "WINDOW_CLOSE_FAILED",
+    "message": "窗口 W90 停办未生效：事务已整体回退，窗口仍为“启用”，可以继续办证；本次撤批与流水均已退回，可稍后重试。",
+    "details": [{
+      "code": "WINDOW_CLOSE_FAILED",
+      "window_code": "W90",
+      "window_status": "active",
+      "can_issue_certificates": true,
+      "remaining_open_batches": 2,
+      "remaining_batch_ids": ["...", "..."],
+      "rolled_back": true
+    }]
+  }
+}
+```
+
+- `can_issue_certificates=true`：停办未生效，窗口照常办证，本次撤批与流水全部退回。
+- `can_issue_certificates=false`：窗口已是停办（例如升级前已关窗但没撤完的旧库），
+  仍不能办证；`remaining_open_batches` 给出待续撤批次数量，重试停办接口即可撤完。
 
 ## 4. 接口一览
 
@@ -79,7 +120,7 @@ python3 scripts/demo_flow.py http://127.0.0.1:8000
 | GET | `/stats` | 窗口/批次/证书/报印/迟报/流水计数 |
 | GET | `/windows` | 窗口列表（含批次计数） |
 | POST | `/windows` | 新建窗口（接替窗口） |
-| POST | `/windows/{code}/close` | 窗口停办：关闭窗口并撤销其全部在办批次 |
+| POST | `/windows/{code}/close` | 窗口停办：关闭窗口并在同一事务内撤销其全部在办批次；失败返回 `WINDOW_CLOSE_FAILED`，`details.can_issue_certificates` 说明窗口还能否办证 |
 | POST | `/batches` | **成批登记**（核心）：整批校验，任一冲突 409 且全部不写入 |
 | GET | `/batches` | 批次列表（`window_code/status/q/limit/offset`） |
 | GET | `/batches/{id}` | 批次详情与全部条目状态 |
@@ -134,16 +175,27 @@ seq(name PK, next_value)                                  -- 证书编号发号
    任何冲突抛错即 `ROLLBACK`，冲突批次不留任何记录（测试专门验证了同批干净条目也不落库）。
 3. **学员唯一有效证**：判定条件 `student_no` 存在 `status IN ('pending','issued')` 的记录；
    `void` 不阻挡重新办理，因此撤批后接替窗口可立即用新纸号为该学员办理。
-4. **撤批先入账**：撤批事务内先插入 `batch_cancelled` 流水（含作废/保留纸号清单），
+3. **撤批先入账**：撤批事务内先插入 `batch_cancelled` 流水（含作废/保留纸号清单），
    再把待印证书改为 `void`，与批次状态更新同一事务原子提交。此后任何迟报都必然读到
    已作废状态；流水 `seq` 单调递增，可证明撤批事件早于迟报事件。
-5. **迟报只记实物**：`void` 纸号收到报印成时，照常累加 `print_report_count`、
+4. **停办原子且可续撤**：窗口停办把「窗口置 closed + `window_closed` 流水 + 全部在办
+   批次的撤批」放进**同一个** `BEGIN IMMEDIATE` 事务：任何一批写入失败都整体回退，
+   不会出现“窗口已关、剩余批次仍能签发”。失败响应 `WINDOW_CLOSE_FAILED` 的
+   `details.can_issue_certificates` 明确窗口还能否办证。重复调用停办接口是幂等的：
+   事务内只对仍为 `open` 的批次撤批，已撤批次不再写任何流水，因此**重启后重试、
+   以及升级前“窗口已关但没撤完”的旧库**都能补齐，且绝不重复记账
+   （已撤批次不会产生第二条 `batch_cancelled`）。
+5. **停办即不可签发**：报送印成只有在“证书 pending + 批次 open + 窗口 active”三者
+   同时成立时才签发。窗口一旦停办，即使所属批次尚未续撤完，旧窗待印证凭纸号查询
+   也一律显示 `void`（`recorded_status` 暴露库内真实值），报印成只记实物、绝不补签发；
+   接替窗口可用新纸号为该学员重办。停办前已签发的证保持 `issued`，仍可凭纸号核验。
+6. **迟报只记实物**：`void` 纸号收到报印成时，照常累加 `print_report_count`、
    置 `print_reported=1` 与 `late_after_void=1`，写 `print_reported_late`
    （`payload.applied=false`），但不分配证书号、不改证书状态。
-6. **纸号直查不读名单**：`GET /papers/{paper_no}` 走 `paper_no` 唯一索引单行 +
+7. **纸号直查不读名单**：`GET /papers/{paper_no}` 走 `paper_no` 唯一索引单行 +
    主键/外键联表，O(1) 级定位，不扫描批次条目；连接按请求新建、SQLite 文件持久化，
    撤批期间与进程重启后均可查。
-7. **并发安全**：所有写事务使用 `BEGIN IMMEDIATE` 取写锁，连接设置 `busy_timeout=20s`、
+8. **并发安全**：所有写事务使用 `BEGIN IMMEDIATE` 取写锁，连接设置 `busy_timeout=20s`、
    WAL 模式；测试用 8 线程抢同一纸号、6 线程抢同一学员验证恰有一笔成功。
 
 ## 6. 自测
@@ -152,26 +204,35 @@ seq(name PK, next_value)                                  -- 证书编号发号
 python3 -m pytest tests/ -q
 ```
 
-本次交付环境实测：**22 个测试全部通过**（约 1.4s），覆盖健康检查/文档、双窗口登记、
+本次交付环境实测：**27 个测试全部通过**（约 1.9s），覆盖健康检查/文档、双窗口登记、
 纸号复用（含作废后与大小写归一）、学员占用与整批回滚、批内重复、非法输入 422、
 报印签发与幂等、批量部分成功、撤批保留/作废、迟报语义与流水顺序、接替窗口重办、
-有效学员阻断重办、窗口停办级联撤批、纸号直查、**跨 TestClient/进程重启持久化**、
-并发竞争、统计与流水。
+有效学员阻断重办、**窗口停办级联撤批**、**停办第二批写入失败整体回退且窗口仍可办证**、
+**升级前已关窗未撤完的查询/签发拦截/续撤**、**原库重启后重试不重复记账**、
+纸号直查、跨 TestClient/进程重启持久化、并发竞争、统计与流水。
 
-另有对真实 uvicorn 进程的端到端验证：
+新增的 5 个停办专项测试中，有 4 个在旧代码上复现失败（第二批失败后窗口已关、
+旧库重复停办不撤批、旧窗待印证仍可签发等），修复后全部通过；第 5 个是
+“停办前已签发证仍可核验”的回归测试。
 
-- `python3 scripts/demo_flow.py` 对运行中的服务连续执行 **2 轮**，每轮 **35 项断言全部通过**
-  （第二轮使用新 RUN 标识，证明脚本可重复、库可累积）。
-- 重启 uvicorn（同一 SQLite 文件）后核对：6 张证书状态、4 张有效编号
-  `CERT-20261204-000001..000004`、2 张作废且 `late_after_void=true`、
-  P-002 流水 `[batch_registered, batch_cancelled, certificate_voided, print_reported_late]`
-  均完整可查；`/docs`、`/openapi.json`（13 个路径）、`/redoc`、首页均 200。
+另有对真实 uvicorn 进程的端到端验证（`CERT_DB_PATH` 指向临时库）：
+
+- `python3 scripts/demo_flow.py` 对运行中的服务连续执行 **2 轮**，每轮 **43 项断言全部通过**
+  （第二轮使用新 RUN 标识，证明脚本可重复、库可累积），含第 12 节窗口停办剧本。
+- 用 SQLite 触发器在**第二批**撤批 UPDATE 时制造真实 `RAISE(ABORT)` 写错误：
+  接口返回 500 `WINDOW_CLOSE_FAILED`，`can_issue_certificates=true`、
+  `remaining_open_batches=2`；窗口仍 `active`、两批仍 `open`、无 `window_closed`
+  流水、仍可登记新批次；移除故障后重试一次撤完 3 批，每批 `batch_cancelled` 流水恰好 1 条。
+- 构造升级前中间态（窗口 closed、一批已撤、一批未撤）后核对：凭纸号查未撤批的待印证
+  显示 `void`（`recorded_status=pending`），报印成返回 `physical_recorded_only`；
+  **用原库重启 uvicorn（同一 SQLite 文件）**后调用停办接口，`resumed_from_incomplete_close=true`，
+  仅续撤剩余 1 批，旧库已撤批次的 `batch_cancelled` 仍为 1 条（未重复记账），`/docs` 正常。
 - `docker-compose.yml` 通过 YAML 解析与关键字段语义校验；`app/*.py` 与演示脚本通过
   语法解析，`scripts/demo.sh` 通过 `bash -n`。
 
 ## 7. 待补事项 / 已知限制（如实说明）
 
-1. **本沙箱没有 Docker 运行时**（无 `docker`/`podman` 二进制、无 daemon、无 root），
+1. **本沙箱没有 Docker 运行时**（无 `docker`/`podman` 二进制、无 daemon），
    因此 `docker compose up --build` 未在本机实际执行；镜像内依赖版本与本机实测通过的
    版本一致（`requirements.txt` 已固定），Compose 文件已做静态校验。**建议在有 Docker
    的环境首次交付时跑一次 `docker compose up --build` 并打开 `/docs` 冒烟**（预期与
@@ -183,6 +244,12 @@ python3 -m pytest tests/ -q
 4. API 时间统一为 UTC ISO-8601（容器设置 `TZ=Asia/Shanghai` 不影响接口时间值）；
    如需本地时间展示，可在前端转换或后续加时区字段。
 5. 生产备份建议用 `sqlite3 .backup` 或直接备份挂载卷（WAL 模式下不要只拷 `-wal`）。
+6. 升级前遗留的“窗口已关但批次未撤完”中间态无需迁移脚本：对相应窗口调用一次
+   `POST /windows/{code}/close` 即可续撤；在续撤完成前，查询与签发路径已按停办语义
+   拦截，不会误发证书。`GET /stats` 的 `open_batches_in_closed_windows` 可用于巡检
+   是否还有待续撤的旧窗口。
+7. 停办失败返回 HTTP 500 而非 409：这是数据库写入等运行期故障，不是业务规则冲突；
+   请求本身没有半成功状态，客户端按 `details.can_issue_certificates` 判断后重试即可。
 
 ## 8. 目录结构
 
@@ -198,7 +265,7 @@ python3 -m pytest tests/ -q
 │   ├── serialize.py    # 行→API 视图
 │   ├── errors.py        # 业务异常与统一错误体
 │   └── timeutil.py      # 时间/编号
-├── tests/test_flows.py  # 22 个关键流程/重启/并发测试
+├── tests/test_flows.py  # 27 个关键流程/停办/重启/并发测试
 ├── scripts/demo_flow.py # 带断言的端到端剧本（纯标准库）
 ├── scripts/demo.sh      # 等健康检查并运行 demo_flow
 ├── Dockerfile

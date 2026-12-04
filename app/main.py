@@ -42,7 +42,10 @@ API_DESCRIPTION = """
 4. **撤批语义**：批次撤销后，已签发证书保留有效；待印证书与纸号转为 `void`。
 5. **迟报语义**：撤批先入账，之后旧纸报印成只记 `print.reported=true` 的实物结果，
    证书状态保持 `void`。
-6. **纸号直查**：`GET /papers/{paper_no}` 走唯一索引单行查询，不依赖批次名单，
+6. **停办语义**：窗口停办在**同一事务**内关闭窗口并撤销全部在办批次；任一批失败即整体
+   回退，失败响应 `details.can_issue_certificates` 明确窗口还能否办证。窗口一旦停办，
+   即使所属批次尚未撤完，旧窗待印证凭纸号查询也显示作废、不得签发；已签发证继续有效。
+7. **纸号直查**：`GET /papers/{paper_no}` 走唯一索引单行查询，不依赖批次名单，
    撤批期间与进程重启后均可查（SQLite 持久化）。
 
 ## 推荐演示顺序
@@ -171,7 +174,13 @@ def create_window(payload: WindowCreate) -> dict:
 @app.post(
     "/windows/{code}/close",
     tags=["窗口"],
-    summary="窗口停办：关闭窗口并撤销其所有在办批次",
+    summary="窗口停办：关闭窗口并在同一事务内撤销其所有在办批次",
+    description=(
+        "窗口状态、停办流水与全部撤批在同一事务内原子提交：要么全部生效，"
+        "要么整体回退。失败时 HTTP 500 `WINDOW_CLOSE_FAILED`，"
+        "`details.can_issue_certificates` 明确窗口当前是否还能办证。"
+        "若数据库是升级前“窗口已关但未撤完”的中间态，重复调用会撤完剩余批次且不重复记账。"
+    ),
 )
 def close_window(code: str, payload: WindowCloseRequest | None = Body(default=None)) -> dict:
     return services.close_window(code, payload.reason if payload else None)

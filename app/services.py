@@ -10,7 +10,7 @@ import sqlite3
 from typing import Any
 
 from . import config, db, serialize, timeutil
-from .errors import ConflictError, NotFoundError
+from .errors import ConflictError, NotFoundError, WindowCloseFailedError
 from .schemas import BatchCreate, WindowCreate
 
 
@@ -111,47 +111,153 @@ def create_window(payload: WindowCreate) -> dict[str, Any]:
 
 
 def close_window(code_raw: str, reason: str | None) -> dict[str, Any]:
-    """窗口停办：置为 closed，并撤销其名下所有在办批次。
+    """窗口停办：置为 closed，并在**同一个事务内**撤销其名下所有在办批次。
 
-    已签发证书不受影响；其余待印证书随撤批作废、纸号作废。
+    原子性：窗口状态、窗口停办流水、全部批次的撤批流水与证书作废要么全部提交，
+    要么全部回退。因此不会出现“窗口已关、但所属批次仍能签发”的中间态。
+
+    可恢复：若数据库里存在升级前的历史中间态（窗口已 closed，但仍有 open 批次），
+    重复调用本接口会把剩余批次撤完；已撤过的批次不会重复记账。
+
+    失败：抛 ``WindowCloseFailedError``，``details`` 明确窗口还能否办证。
     """
     code = norm_window_code(code_raw)
-    reason = (reason or f"窗口 {code} 停办").strip()
+    reason = (reason or f"窗口 {code} 停办").strip() or f"窗口 {code} 停办"
 
-    with db.write_transaction() as conn:
-        win = conn.execute("SELECT * FROM windows WHERE code = ?", (code,)).fetchone()
-        if win is None:
-            raise NotFoundError("WINDOW_NOT_FOUND", f"窗口 {code} 不存在")
-        if win["status"] == "closed":
-            already_closed = True
-            open_ids = []
-        else:
-            already_closed = False
+    prior_status: str | None = None
+    had_open_batches = False
+
+    try:
+        with db.write_transaction() as conn:
+            win = conn.execute("SELECT * FROM windows WHERE code = ?", (code,)).fetchone()
+            if win is None:
+                raise NotFoundError("WINDOW_NOT_FOUND", f"窗口 {code} 不存在")
+
+            prior_status = win["status"]
+            was_closed = prior_status == "closed"
             open_rows = conn.execute(
-                "SELECT id, batch_no FROM batches WHERE window_code = ? AND status = 'open' "
+                "SELECT * FROM batches WHERE window_code = ? AND status = 'open' "
                 "ORDER BY created_at, rowid",
                 (code,),
             ).fetchall()
+            had_open_batches = bool(open_rows)
             open_ids = [r["id"] for r in open_rows]
-            conn.execute(
-                "UPDATE windows SET status = 'closed' WHERE code = ?", (code,)
-            )
-            _add_ledger(
-                conn,
-                "window_closed",
-                payload={"code": code, "name": win["name"], "reason": reason,
-                         "cancelled_batch_ids": open_ids},
-            )
 
-    cancelled_batches = [cancel_batch(bid, reason) for bid in open_ids]
+            # 窗口状态与全部撤批在同一 BEGIN IMMEDIATE 事务中提交。
+            conn.execute("UPDATE windows SET status = 'closed' WHERE code = ?", (code,))
+            if not was_closed:
+                _add_ledger(
+                    conn,
+                    "window_closed",
+                    payload={
+                        "code": code,
+                        "name": win["name"],
+                        "reason": reason,
+                        "cancelled_batch_ids": open_ids,
+                    },
+                )
+            elif open_ids:
+                # 历史中间态（升级前已关窗但未撤完）：记录本次续撤，避免误解为重复关闭。
+                _add_ledger(
+                    conn,
+                    "window_close_resumed",
+                    payload={
+                        "code": code,
+                        "name": win["name"],
+                        "reason": reason,
+                        "remaining_batch_ids": open_ids,
+                    },
+                )
+
+            for batch in open_rows:
+                _cancel_batch_in_tx(conn, batch, reason)
+    except NotFoundError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - 任何失败都要说明窗口当前能否办证
+        snapshot = _close_failure_snapshot(code)
+        known = snapshot is not None
+        can_issue = bool(snapshot and snapshot["window_status"] == "active")
+        if not known:
+            message = (
+                f"窗口 {code} 停办失败，且暂时无法读取窗口当前状态；"
+                f"无法确认是否还能办证，请稍后查询 GET /windows 后重试。"
+                f"原因：{type(exc).__name__}: {exc}"
+            )
+        elif can_issue:
+            message = (
+                f"窗口 {code} 停办未生效：事务已整体回退，窗口仍为“启用”，可以继续办证；"
+                f"本次撤批与流水均已退回，可稍后重试。原因：{type(exc).__name__}: {exc}"
+            )
+        else:
+            message = (
+                f"窗口 {code} 停办仍未完成：窗口已是“停办”，不能办证；"
+                f"尚有 {snapshot['remaining_open_batches']} 个在办批次未撤完，"
+                f"请重试 POST /windows/{code}/close 完成剩余撤批。"
+                f"原因：{type(exc).__name__}: {exc}"
+            )
+        details = [
+            {
+                "code": "WINDOW_CLOSE_FAILED",
+                "window_code": code,
+                "window_status": snapshot["window_status"] if known else None,
+                "window_status_label": (
+                    config.WINDOW_STATUS_LABELS.get(snapshot["window_status"], "")
+                    if known
+                    else None
+                ),
+                # 读不到状态时为 None：明确表示“未知”，不臆断
+                "can_issue_certificates": can_issue if known else None,
+                "remaining_open_batches": (
+                    snapshot["remaining_open_batches"] if known else None
+                ),
+                "remaining_batch_ids": (
+                    snapshot["remaining_batch_ids"] if known else None
+                ),
+                "rolled_back": True,
+            }
+        ]
+        raise WindowCloseFailedError(message, details) from exc
+
+    cancelled_batches = [get_batch(bid) for bid in open_ids]
     win_view = next((w for w in list_windows() if w["code"] == code), None)
     return {
         "window": win_view,
-        "already_closed": already_closed,
+        "already_closed": prior_status == "closed" and not had_open_batches,
+        "window_status": "closed",
+        "window_status_label": config.WINDOW_STATUS_LABELS["closed"],
+        "can_issue_certificates": False,
         "reason": reason,
         "cancelled_batches": cancelled_batches,
         "cancelled_batch_count": len(cancelled_batches),
+        "resumed_from_incomplete_close": prior_status == "closed" and had_open_batches,
     }
+
+
+def _close_failure_snapshot(code: str) -> dict[str, Any] | None:
+    """失败后读取已提交状态，用于说明窗口当前是否能办证。"""
+    try:
+        conn = db.connect()
+        try:
+            win = conn.execute(
+                "SELECT status FROM windows WHERE code = ?", (code,)
+            ).fetchone()
+            if win is None:
+                return None
+            remaining = conn.execute(
+                "SELECT id FROM batches WHERE window_code = ? AND status = 'open' "
+                "ORDER BY created_at, rowid",
+                (code,),
+            ).fetchall()
+            return {
+                "window_status": win["status"],
+                "remaining_open_batches": len(remaining),
+                "remaining_batch_ids": [r["id"] for r in remaining],
+            }
+        finally:
+            conn.close()
+    except Exception:  # noqa: BLE001 - 连状态都读不到时仍返回明确结构
+        return None
+
 
 
 # ---------------------------------------------------------------------------
@@ -266,14 +372,18 @@ def register_batch(payload: BatchCreate) -> dict[str, Any]:
                     }
                 )
 
-        # 每名学员至多一张“待印/有效”的证；作废证不阻挡重新办理
+        # 每名学员至多一张“待印/有效”的证；作废证不阻挡重新办理。
+        # 窗口已停办时，其中尚未落库作废的 pending 视为已作废（历史中间态）。
         for student_no in seen_students:
             rows = conn.execute(
                 """
-                SELECT paper_no, status, batch_id
-                FROM certificates
-                WHERE student_no = ? AND status IN ('pending', 'issued')
-                ORDER BY created_at, rowid
+                SELECT c.paper_no, c.status, c.batch_id
+                FROM certificates c
+                JOIN windows w ON w.code = c.window_code
+                WHERE c.student_no = ?
+                  AND c.status IN ('pending', 'issued')
+                  AND NOT (c.status = 'pending' AND w.status = 'closed')
+                ORDER BY c.created_at, c.rowid
                 """,
                 (student_no,),
             ).fetchall()
@@ -396,12 +506,21 @@ def list_batches(
         items = []
         for r in rows:
             counts = conn.execute(
-                "SELECT status, COUNT(*) AS n FROM certificates WHERE batch_id = ? GROUP BY status",
+                """
+                SELECT CASE
+                         WHEN c.status = 'pending' AND w.status = 'closed' THEN 'void'
+                         ELSE c.status
+                       END AS effective_status,
+                       COUNT(*) AS n
+                FROM certificates c JOIN windows w ON w.code = c.window_code
+                WHERE c.batch_id = ?
+                GROUP BY effective_status
+                """,
                 (r["id"],),
             ).fetchall()
             status_counts = {"pending": 0, "issued": 0, "void": 0}
             for c in counts:
-                status_counts[c["status"]] = c["n"]
+                status_counts[c["effective_status"]] = c["n"]
             items.append(
                 {
                     "id": r["id"],
@@ -437,6 +556,72 @@ def get_batch(batch_id: str) -> dict[str, Any]:
 # 撤批（撤批先入账；已签发保留，其余纸号作废）
 # ---------------------------------------------------------------------------
 
+def _cancel_batch_in_tx(conn: sqlite3.Connection, batch: sqlite3.Row, reason: str) -> bool:
+    """在调用方已开启的写事务内撤销一个批次；返回 ``already_cancelled``。
+
+    撤批流水先写入（入账），再作废待印证书；已签发证书原样保留。
+    幂等：批次已是 cancelled 时不做任何写入、不重复记账。
+    """
+    if batch["status"] == "cancelled":
+        return True
+
+    certs = conn.execute(
+        "SELECT * FROM certificates WHERE batch_id = ? ORDER BY rowid", (batch["id"],)
+    ).fetchall()
+
+    voided_papers: list[str] = []
+    retained_papers: list[str] = []
+    for c in certs:
+        if c["status"] == "pending":
+            voided_papers.append(c["paper_no"])
+        elif c["status"] == "issued":
+            retained_papers.append(c["paper_no"])
+
+    ts = timeutil.now_iso()
+
+    # 撤批流水先写入（入账），再更新状态；同一事务原子提交，
+    # 因此任何之后到达的迟报都一定能读到“已撤批/已作废”。
+    _add_ledger(
+        conn,
+        "batch_cancelled",
+        batch_id=batch["id"],
+        payload={
+            "batch_no": batch["batch_no"],
+            "window_code": batch["window_code"],
+            "reason": reason,
+            "voided_papers": voided_papers,
+            "retained_issued_papers": retained_papers,
+            "voided_count": len(voided_papers),
+            "retained_count": len(retained_papers),
+        },
+    )
+
+    for c in certs:
+        if c["status"] == "pending":
+            # 待印证书随撤批作废；纸号同时作废且永不复用
+            conn.execute(
+                "UPDATE certificates SET status = 'void', voided_at = ?, void_reason = ? "
+                "WHERE id = ?",
+                (ts, reason, c["id"]),
+            )
+            _add_ledger(
+                conn,
+                "certificate_voided",
+                batch_id=batch["id"],
+                paper_no=c["paper_no"],
+                student_no=c["student_no"],
+                payload={"reason": reason, "paper_no": c["paper_no"]},
+            )
+        # issued 的证书原样保留：已签发的证照继续使用
+
+    conn.execute(
+        "UPDATE batches SET status = 'cancelled', cancelled_at = ?, cancel_reason = ? "
+        "WHERE id = ?",
+        (ts, reason, batch["id"]),
+    )
+    return False
+
+
 def cancel_batch(batch_id: str, reason: str | None = None) -> dict[str, Any]:
     reason = (reason or "批次撤批").strip() or "批次撤批"
 
@@ -444,65 +629,7 @@ def cancel_batch(batch_id: str, reason: str | None = None) -> dict[str, Any]:
         batch = conn.execute("SELECT * FROM batches WHERE id = ?", (batch_id,)).fetchone()
         if batch is None:
             raise NotFoundError("BATCH_NOT_FOUND", f"批次 {batch_id} 不存在")
-
-        if batch["status"] == "cancelled":
-            already = True
-        else:
-            already = False
-            certs = conn.execute(
-                "SELECT * FROM certificates WHERE batch_id = ? ORDER BY rowid", (batch_id,)
-            ).fetchall()
-
-            voided_papers: list[str] = []
-            retained_papers: list[str] = []
-            for c in certs:
-                if c["status"] == "pending":
-                    voided_papers.append(c["paper_no"])
-                elif c["status"] == "issued":
-                    retained_papers.append(c["paper_no"])
-
-            ts = timeutil.now_iso()
-
-            # 撤批流水先写入（入账），再更新状态；同一事务原子提交，
-            # 因此任何之后到达的迟报都一定能读到“已撤批/已作废”。
-            _add_ledger(
-                conn,
-                "batch_cancelled",
-                batch_id=batch_id,
-                payload={
-                    "batch_no": batch["batch_no"],
-                    "window_code": batch["window_code"],
-                    "reason": reason,
-                    "voided_papers": voided_papers,
-                    "retained_issued_papers": retained_papers,
-                    "voided_count": len(voided_papers),
-                    "retained_count": len(retained_papers),
-                },
-            )
-
-            for c in certs:
-                if c["status"] == "pending":
-                    # 待印证书随撤批作废；纸号同时作废且永不复用
-                    conn.execute(
-                        "UPDATE certificates SET status = 'void', voided_at = ?, void_reason = ? "
-                        "WHERE id = ?",
-                        (ts, reason, c["id"]),
-                    )
-                    _add_ledger(
-                        conn,
-                        "certificate_voided",
-                        batch_id=batch_id,
-                        paper_no=c["paper_no"],
-                        student_no=c["student_no"],
-                        payload={"reason": reason, "paper_no": c["paper_no"]},
-                    )
-                # issued 的证书原样保留：已签发的证照继续使用
-
-            conn.execute(
-                "UPDATE batches SET status = 'cancelled', cancelled_at = ?, cancel_reason = ? "
-                "WHERE id = ?",
-                (ts, reason, batch_id),
-            )
+        already = _cancel_batch_in_tx(conn, batch, reason)
 
     view = get_batch(batch_id)
     view["cancel_result"] = {
@@ -524,7 +651,14 @@ def report_print(paper_no_raw: str, note: str | None = None) -> dict[str, Any]:
 
     with db.write_transaction() as conn:
         cert = conn.execute(
-            "SELECT * FROM certificates WHERE paper_no = ?", (paper,)
+            """
+            SELECT c.*, w.status AS window_status, b.status AS batch_status
+            FROM certificates c
+            JOIN windows w ON w.code = c.window_code
+            JOIN batches b ON b.id = c.batch_id
+            WHERE c.paper_no = ?
+            """,
+            (paper,),
         ).fetchone()
         if cert is None:
             raise NotFoundError(
@@ -535,6 +669,14 @@ def report_print(paper_no_raw: str, note: str | None = None) -> dict[str, Any]:
         ts = timeutil.now_iso()
         first_report = not bool(cert["print_reported"])
 
+        # 只有“批次在办且窗口未停办”的待印证才能签发。窗口一旦停办，
+        # 即使所属批次因历史中间态尚未撤完，也不得再签发。
+        issuable = (
+            cert["status"] == "pending"
+            and cert["window_status"] == "active"
+            and cert["batch_status"] == "open"
+        )
+
         # 无论证书处于什么状态，“印成”这个实物结果都先如实记录
         conn.execute(
             "UPDATE certificates SET print_report_count = print_report_count + 1, "
@@ -544,7 +686,7 @@ def report_print(paper_no_raw: str, note: str | None = None) -> dict[str, Any]:
             (ts, ts, note, cert["id"]),
         )
 
-        if cert["status"] == "pending":
+        if issuable:
             cert_no = _next_cert_no(conn)
             conn.execute(
                 "UPDATE certificates SET status = 'issued', cert_no = ?, issued_at = ? "
@@ -588,7 +730,11 @@ def report_print(paper_no_raw: str, note: str | None = None) -> dict[str, Any]:
             outcome = "already_issued"
             message = "该纸号此前已报印成并签发，本次为重复报送，状态不变"
 
-        else:  # status == 'void'：撤批已先入账，迟报只记实物结果
+        else:  # 已作废，或窗口已停办但历史批次尚未续撤：迟报只记实物结果
+            if cert["status"] == "pending":
+                reason_detail = "窗口已停办，该待印证已不可签发"
+            else:
+                reason_detail = "该批次已撤批、证书已作废"
             conn.execute(
                 "UPDATE certificates SET late_after_void = 1 WHERE id = ?", (cert["id"],)
             )
@@ -602,12 +748,13 @@ def report_print(paper_no_raw: str, note: str | None = None) -> dict[str, Any]:
                     "applied": False,
                     "physical_result": "printed",
                     "note": note,
-                    "message": "撤批先入账后收到旧纸迟报：仅记录实物打印结果，证书仍为作废",
+                    "message": f"撤批/停办先入账后收到旧纸迟报：仅记录实物打印结果，证书仍为作废"
+                               f"（{reason_detail}）",
                 },
             )
             outcome = "physical_recorded_only"
             message = (
-                "该批次已撤批、证书已作废；本次迟报仅记录实物印成结果，"
+                f"{reason_detail}；本次迟报仅记录实物印成结果，"
                 "证书状态保持“作废”，不会重新签发"
             )
 
@@ -740,7 +887,7 @@ def list_student_certificates(student_no_raw: str) -> dict[str, Any]:
     try:
         rows = conn.execute(
             f"""
-            SELECT c.*, w.name AS window_name,
+            SELECT c.*, w.name AS window_name, w.status AS window_status,
                    b.batch_no AS batch_no, b.status AS batch_status,
                    b.cancelled_at AS batch_cancelled_at
             FROM certificates c
@@ -818,15 +965,34 @@ def stats() -> dict[str, Any]:
             "batches_total": scalar("SELECT COUNT(*) FROM batches"),
             "batches_open": scalar("SELECT COUNT(*) FROM batches WHERE status='open'"),
             "batches_cancelled": scalar("SELECT COUNT(*) FROM batches WHERE status='cancelled'"),
+            "open_batches_in_closed_windows": scalar(
+                """
+                SELECT COUNT(*) FROM batches b JOIN windows w ON w.code = b.window_code
+                WHERE b.status = 'open' AND w.status = 'closed'
+                """
+            ),
             "certificates_total": scalar("SELECT COUNT(*) FROM certificates"),
             "certificates_pending": scalar(
-                "SELECT COUNT(*) FROM certificates WHERE status='pending'"
+                """
+                SELECT COUNT(*) FROM certificates c JOIN windows w ON w.code = c.window_code
+                WHERE c.status = 'pending' AND w.status = 'active'
+                """
+            ),
+            "certificates_pending_in_closed_windows": scalar(
+                """
+                SELECT COUNT(*) FROM certificates c JOIN windows w ON w.code = c.window_code
+                WHERE c.status = 'pending' AND w.status = 'closed'
+                """
             ),
             "certificates_issued": scalar(
                 "SELECT COUNT(*) FROM certificates WHERE status='issued'"
             ),
             "certificates_void": scalar(
-                "SELECT COUNT(*) FROM certificates WHERE status='void'"
+                """
+                SELECT COUNT(*) FROM certificates c JOIN windows w ON w.code = c.window_code
+                WHERE c.status = 'void'
+                   OR (c.status = 'pending' AND w.status = 'closed')
+                """
             ),
             "papers_print_reported": scalar(
                 "SELECT COUNT(*) FROM certificates WHERE print_reported=1"

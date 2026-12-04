@@ -428,8 +428,257 @@ def test_paper_query_does_not_require_batch_roster_and_unknown(client):
 
 
 # ---------------------------------------------------------------------------
-# 重启持久化
+# 窗口停办的原子性、失败可重试、升级前中间态恢复
 # ---------------------------------------------------------------------------
+
+def _make_two_batch_window(client, code="W06", prefix="P-W6"):
+    client.post("/windows", json={"code": code, "name": "停办测试窗口"})
+    b1 = _register(client, code, [
+        {"student_no": "S1", "student_name": "张三", "paper_no": f"{prefix}-1"},
+    ]).json()
+    b2 = _register(client, code, [
+        {"student_no": "S2", "student_name": "李四", "paper_no": f"{prefix}-2"},
+        {"student_no": "S3", "student_name": "王五", "paper_no": f"{prefix}-3"},
+    ]).json()
+    return b1, b2
+
+
+def _batch_cancel_ledger(client, batch_id):
+    events = client.get(f"/ledger?batch_id={batch_id}&event_type=batch_cancelled").json()
+    return events["events"]
+
+
+def test_close_window_second_batch_failure_rolls_back_everything(client, monkeypatch):
+    """第二批撤批写入失败：窗口不能关、不能有任何半截生效，且能原样重试。"""
+    b1, b2 = _make_two_batch_window(client)
+    from app import services
+
+    real = services._cancel_batch_in_tx
+    calls = {"n": 0}
+
+    def flaky(conn, batch, reason):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            # 第一批判已写入本事务，第二批判写入时报数据库错误
+            raise sqlite3.OperationalError("disk I/O error (simulated)")
+        return real(conn, batch, reason)
+
+    monkeypatch.setattr(services, "_cancel_batch_in_tx", flaky)
+    r = client.post("/windows/W06/close", json={"reason": "停办"})
+    assert r.status_code == 500, r.text
+    err = r.json()["error"]
+    assert err["code"] == "WINDOW_CLOSE_FAILED"
+    detail = err["details"][0]
+    # 关键：明确窗口还能办证
+    assert detail["can_issue_certificates"] is True
+    assert detail["window_status"] == "active"
+    assert detail["remaining_open_batches"] == 2
+    assert detail["rolled_back"] is True
+    assert "可以继续办证" in err["message"]
+
+    # 窗口仍为启用，两个批次仍在办，证书仍待印，流水没有任何本次写入
+    win = next(w for w in client.get("/windows").json() if w["code"] == "W06")
+    assert win["status"] == "active"
+    for b in (b1, b2):
+        view = client.get(f"/batches/{b['id']}").json()
+        assert view["status"] == "open"
+    assert client.get("/papers/P-W6-1").json()["certificate"]["status"] == "pending"
+    assert client.get("/papers/P-W6-2").json()["certificate"]["status"] == "pending"
+    assert len(_batch_cancel_ledger(client, b1["id"])) == 0
+    assert len(_batch_cancel_ledger(client, b2["id"])) == 0
+    assert client.get("/ledger?event_type=window_closed").json()["total"] == 0
+
+    # 窗口照常办证：可以继续登记新批次、也可以照常签发（证明停办未生效）
+    r = _register(client, "W06", [
+        {"student_no": "S9", "student_name": "赵六", "paper_no": "P-W6-9"},
+    ])
+    assert r.status_code == 201, r.text
+    issued = client.post("/papers/P-W6-2/print-report").json()
+    assert issued["report_outcome"] == "issued"
+    assert issued["certificate"]["status"] == "issued"
+    assert issued["certificate"]["certificate_no"] is not None
+
+    # 重试：撤完剩下的全部批次，且每批只记账一次
+    monkeypatch.setattr(services, "_cancel_batch_in_tx", real)
+    r = client.post("/windows/W06/close", json={"reason": "停办"})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["window_status"] == "closed"
+    assert body["can_issue_certificates"] is False
+    assert body["cancelled_batch_count"] == 3
+    assert body["already_closed"] is False
+    assert body["resumed_from_incomplete_close"] is False
+    for b in (b1, b2):
+        assert client.get(f"/batches/{b['id']}").json()["status"] == "cancelled"
+        assert len(_batch_cancel_ledger(client, b["id"])) == 1
+    assert client.get("/papers/P-W6-1").json()["certificate"]["status"] == "void"
+    assert client.get("/papers/P-W6-3").json()["certificate"]["status"] == "void"
+    # 停办失败期间已签发的证照：停办生效后仍保留有效、编号可核验
+    kept = client.get("/papers/P-W6-2").json()
+    assert kept["certificate"]["status"] == "issued"
+    assert kept["certificate"]["certificate_no"] == issued["certificate"]["certificate_no"]
+
+    # 再次停办幂等：不再产生任何撤批记账
+    r2 = client.post("/windows/W06/close")
+    assert r2.status_code == 200 and r2.json()["already_closed"] is True
+    for b in (b1, b2):
+        assert len(_batch_cancel_ledger(client, b["id"])) == 1
+
+
+def test_close_failure_on_legacy_closed_window_reports_cannot_issue(client, monkeypatch):
+    """升级前已关窗但没撤完的库：失败信息必须说明窗口仍停办、还能不能办证。"""
+    b1, b2 = _make_two_batch_window(client, code="W07", prefix="P-W7")
+    # 构造升级前中间态：窗口已 closed，两个批次仍 open
+    import os
+
+    conn = sqlite3.connect(os.environ["CERT_DB_PATH"])
+    conn.execute("UPDATE windows SET status='closed' WHERE code='W07'")
+    conn.commit()
+    conn.close()
+
+    from app import services
+
+    def boom(conn, batch, reason):
+        raise sqlite3.OperationalError("locked (simulated)")
+
+    monkeypatch.setattr(services, "_cancel_batch_in_tx", boom)
+    r = client.post("/windows/W07/close")
+    assert r.status_code == 500, r.text
+    err = r.json()["error"]
+    detail = err["details"][0]
+    assert detail["can_issue_certificates"] is False
+    assert detail["window_status"] == "closed"
+    assert detail["remaining_open_batches"] == 2
+    assert "不能办证" in err["message"]
+
+    # 即便重试仍失败，停办已生效的语义也成立：任何待印证都不能再签发
+    q = client.get("/papers/P-W7-1").json()
+    assert q["certificate"]["status"] == "void"
+    late = client.post("/papers/P-W7-1/print-report").json()
+    assert late["report_outcome"] == "physical_recorded_only"
+    assert late["certificate"]["status"] == "void"
+    assert late["certificate"]["certificate_no"] is None
+
+
+def test_legacy_closed_window_paper_query_shows_void_and_blocks_issue(client):
+    """凭纸号查旧窗的待印证：窗口一停办即显示作废，不能签发，可被接替窗口重办。"""
+    b1, b2 = _make_two_batch_window(client, code="W08", prefix="P-W8")
+
+    conn = sqlite3.connect(__import__("os").environ["CERT_DB_PATH"])
+    conn.execute("UPDATE windows SET status='closed' WHERE code='W08'")
+    conn.commit()
+    conn.close()
+
+    # 尚未续撤：库内仍是 pending，但对外必须显示 void
+    q = client.get("/papers/P-W8-1").json()
+    assert q["certificate"]["status"] == "void"
+    assert q["certificate"]["status_label"] == "作废"
+    assert q["certificate"]["recorded_status"] == "pending"
+    assert q["certificate"]["void_is_effective_only"] is True
+    assert q["batch"]["status"] == "open"  # 批次尚未撤完
+
+    # 报送印成：只记实物，绝不签发
+    r = client.post("/papers/P-W8-1/print-report").json()
+    assert r["report_outcome"] == "physical_recorded_only"
+    assert r["certificate"]["status"] == "void"
+    assert r["certificate"]["certificate_no"] is None
+    assert r["print"]["reported"] is True
+    assert r["print"]["late_after_void"] is True
+
+    # 接替窗口可用新纸号为该学员重办（旧待印证已视为作废，不构成占用）
+    r = _register(client, "W02", [
+        {"student_no": "S1", "student_name": "张三", "paper_no": "P-W8-NEW"},
+    ])
+    assert r.status_code == 201, r.text
+    assert client.post("/papers/P-W8-NEW/print-report").json()["report_outcome"] == "issued"
+
+    # 旧纸号仍不可复用
+    r = _register(client, "W02", [
+        {"student_no": "S8", "student_name": "新学员", "paper_no": "P-W8-1"},
+    ])
+    assert r.status_code == 409
+
+    # 停办接口续撤剩余批次：现在落库作废，不再需要“仅展示作废”
+    body = client.post("/windows/W08/close").json()
+    assert body["resumed_from_incomplete_close"] is True
+    assert body["cancelled_batch_count"] == 2
+    q = client.get("/papers/P-W8-1").json()
+    assert q["certificate"]["recorded_status"] == "void"
+    assert q["certificate"]["void_is_effective_only"] is False
+    assert client.get(f"/batches/{b1['id']}").json()["status"] == "cancelled"
+    assert client.get(f"/batches/{b2['id']}").json()["status"] == "cancelled"
+
+
+def test_close_retry_after_restart_does_not_double_book(tmp_path, monkeypatch):
+    """用原库重启后重试：撤完剩余批次；升级前部分已撤的批次不重复记账。"""
+    db_path = tmp_path / "restart-close.db"
+    monkeypatch.setenv("CERT_DB_PATH", str(db_path))
+
+    from fastapi.testclient import TestClient
+
+    from app import db
+    from app.main import app
+
+    db.init_db()
+    with TestClient(app) as c1:
+        c1.post("/windows", json={"code": "W09", "name": "重启停办窗口"})
+        b1 = _register(c1, "W09", [
+            {"student_no": "S1", "student_name": "张三", "paper_no": "P-W9-1"},
+        ]).json()
+        b2 = _register(c1, "W09", [
+            {"student_no": "S2", "student_name": "李四", "paper_no": "P-W9-2"},
+        ]).json()
+        # 先签发一张，验证停办/续撤后仍有效
+        c1.post("/papers/P-W9-1/print-report")
+        # 模拟旧版本“撤了第一批、窗口已关、第二批没撤完”的中间态
+        c1.post(f"/batches/{b2['id']}/cancel", json={"reason": "旧版本部分撤批"})
+        conn = sqlite3.connect(str(db_path))
+        conn.execute("UPDATE windows SET status='closed' WHERE code='W09'")
+        conn.commit()
+        conn.close()
+        ledger_pre = c1.get(f"/ledger?batch_id={b2['id']}&event_type=batch_cancelled").json()["total"]
+        assert ledger_pre == 1
+
+    # 全新客户端 = 进程重启；原库重启后重试停办接口
+    with TestClient(app) as c2:
+        r = c2.post("/windows/W09/close")
+        assert r.status_code == 200, r.text
+        body = r.json()
+        assert body["resumed_from_incomplete_close"] is True
+        assert body["cancelled_batch_count"] == 1  # 只剩 b1 需要撤
+        # 已撤的 b2 不重复记账
+        assert c2.get(f"/ledger?batch_id={b2['id']}&event_type=batch_cancelled").json()["total"] == 1
+        assert c2.get(f"/ledger?batch_id={b1['id']}&event_type=batch_cancelled").json()["total"] == 1
+        assert c2.get(f"/batches/{b1['id']}").json()["status"] == "cancelled"
+        # 此前已签发的证仍有效，可核验
+        keep = c2.get("/papers/P-W9-1").json()
+        assert keep["certificate"]["status"] == "issued"
+        assert keep["certificate"]["certificate_no"] is not None
+        # 停办后旧窗不能登记
+        assert _register(c2, "W09", [
+            {"student_no": "S9", "student_name": "赵六", "paper_no": "P-W9-9"},
+        ]).status_code == 409
+        # 再次重试仍不重复记账
+        r2 = c2.post("/windows/W09/close")
+        assert r2.json()["already_closed"] is True
+        for b in (b1, b2):
+            assert c2.get(f"/ledger?batch_id={b['id']}&event_type=batch_cancelled").json()["total"] == 1
+
+
+def test_close_window_keeps_issued_certificate_verifiable(client):
+    b1, _ = _make_two_batch_window(client, code="W10", prefix="P-W10")
+    issued = client.post("/papers/P-W10-1/print-report").json()
+    cert_no = issued["certificate"]["certificate_no"]
+    r = client.post("/windows/W10/close")
+    assert r.status_code == 200
+    q = client.get("/papers/P-W10-1").json()
+    assert q["certificate"]["status"] == "issued"
+    assert q["certificate"]["certificate_no"] == cert_no
+    # 重复报送（已签发）仍幂等
+    assert client.post("/papers/P-W10-1/print-report").json()["report_outcome"] == "already_issued"
+
+
+
 
 def test_data_survives_client_restart(tmp_path, monkeypatch):
     db_path = tmp_path / "restart.db"

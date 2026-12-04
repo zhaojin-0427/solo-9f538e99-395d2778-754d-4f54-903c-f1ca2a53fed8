@@ -9,8 +9,25 @@ from typing import Any
 from . import config
 
 
+def effective_cert_status(row: sqlite3.Row) -> str:
+    """计算对外展示的证书状态。
+
+    正常路径下证书状态与库内一致。唯一例外是升级前的历史中间态：窗口已是
+    ``closed``，但因当时撤批非原子而仍有 ``open`` 批次，其中待印证尚未落库作废。
+    此时对外一律按“作废”展示（不可签发、不可重办），实际 ``void`` 落库由重复
+    调用停办接口续撤完成。
+    """
+    status = row["status"]
+    window_status = row["window_status"] if "window_status" in row.keys() else "active"
+    if status == "pending" and window_status == "closed":
+        return "void"
+    return status
+
+
 def certificate_view(row: sqlite3.Row) -> dict[str, Any]:
     """单条证书/纸号的完整视图（凭纸号查询与批次明细共用）。"""
+    status = effective_cert_status(row)
+    derived_void = status == "void" and row["status"] == "pending"
     return {
         "paper_no": row["paper_no"],
         "raw_paper_no": row["raw_paper_no"],
@@ -19,6 +36,7 @@ def certificate_view(row: sqlite3.Row) -> dict[str, Any]:
         "window": {
             "code": row["window_code"],
             "name": row["window_name"] if "window_name" in row.keys() else None,
+            "status": row["window_status"] if "window_status" in row.keys() else None,
         },
         "batch": {
             "id": row["batch_id"],
@@ -45,11 +63,17 @@ def certificate_view(row: sqlite3.Row) -> dict[str, Any]:
             "certificate_no": row["cert_no"],
             "student_no": row["student_no"],
             "student_name": row["student_name"],
-            "status": row["status"],
-            "status_label": config.CERT_STATUS_LABELS.get(row["status"], row["status"]),
+            "status": status,
+            "status_label": config.CERT_STATUS_LABELS.get(status, status),
+            "recorded_status": row["status"],
+            "void_is_effective_only": derived_void,
             "issued_at": row["issued_at"],
             "voided_at": row["voided_at"],
-            "void_reason": row["void_reason"],
+            "void_reason": (
+                row["void_reason"]
+                if row["void_reason"]
+                else ("窗口已停办，批次待续撤" if derived_void else None)
+            ),
         },
     }
 
@@ -58,6 +82,7 @@ def certificate_view(row: sqlite3.Row) -> dict[str, Any]:
 PAPER_VIEW_SQL = """
 SELECT c.*,
        w.name  AS window_name,
+       w.status AS window_status,
        b.batch_no AS batch_no,
        b.status AS batch_status,
        b.cancelled_at AS batch_cancelled_at
@@ -94,7 +119,7 @@ def batch_view(conn: sqlite3.Connection, batch_id: str) -> dict[str, Any] | None
 
     cert_rows = conn.execute(
         f"""
-        SELECT c.*, w.name AS window_name,
+        SELECT c.*, w.name AS window_name, w.status AS window_status,
                b.batch_no AS batch_no,
                b.status AS batch_status,
                b.cancelled_at AS batch_cancelled_at

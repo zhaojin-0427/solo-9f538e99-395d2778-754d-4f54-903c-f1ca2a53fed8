@@ -259,13 +259,58 @@ def main() -> int:
     _, unknown = call("GET", "/papers/P-DOES-NOT-EXIST", expect=200)
     check("未知纸号 registered=false", unknown.get("registered") is False)
 
-    # 12. 概览
-    section("12. 全局统计")
+    # 12. 窗口停办：一次撤完全部在办批次，已签发保留
+    section("12. 窗口停办：两个在办批次一次撤完，已签发证保留")
+    wcode = f"W-{RUN}"
+    _, _w = call("POST", "/windows", {"code": wcode, "name": f"停办演示窗口 {RUN}"}, expect=201)
+    _, wb1 = call("POST", "/batches", {
+        "window_code": wcode,
+        "items": [{"student_no": f"S{RUN}-11", "student_name": "钱七",
+                   "paper_no": f"P-{RUN}-W1"}],
+    }, expect=201)
+    _, wb2 = call("POST", "/batches", {
+        "window_code": wcode,
+        "items": [{"student_no": f"S{RUN}-12", "student_name": "孙八",
+                   "paper_no": f"P-{RUN}-W2"}],
+    }, expect=201)
+    _, w_issued = call("POST", f"/papers/P-{RUN}-W1/print-report", {}, expect=200)
+    w_cert_no = w_issued["certificate"]["certificate_no"]
+    _, w_closed = call("POST", f"/windows/{wcode}/close",
+                       {"reason": "窗口停办演示"}, expect=200)
+    check("窗口状态 closed 且明确不可再办证",
+          w_closed["window_status"] == "closed"
+          and w_closed["can_issue_certificates"] is False)
+    check("两个在办批次一次全部撤销",
+          w_closed["cancelled_batch_count"] == 2
+          and all(b["status"] == "cancelled" for b in w_closed["cancelled_batches"]))
+    _, w_p1 = call("GET", f"/papers/P-{RUN}-W1", expect=200)
+    check("停办前已签发的证仍有效可核验",
+          w_p1["certificate"]["status"] == "issued"
+          and w_p1["certificate"]["certificate_no"] == w_cert_no)
+    _, w_p2 = call("GET", f"/papers/P-{RUN}-W2", expect=200)
+    check("停办后旧窗待印证显示作废", w_p2["certificate"]["status"] == "void")
+    _, w_late = call("POST", f"/papers/P-{RUN}-W2/print-report", {}, expect=200)
+    check("停办后旧纸迟报只记实物、不补签发",
+          w_late["report_outcome"] == "physical_recorded_only"
+          and w_late["certificate"]["certificate_no"] is None)
+    _, w_reg = call("POST", "/batches", {
+        "window_code": wcode,
+        "items": [{"student_no": f"S{RUN}-13", "student_name": "周九",
+                   "paper_no": f"P-{RUN}-W3"}],
+    }, expect=409)
+    check("停办窗口不能登记新批次", w_reg["error"]["code"] == "WINDOW_CLOSED")
+    _, w_again = call("POST", f"/windows/{wcode}/close", {}, expect=200)
+    check("重复停办幂等（already_closed=true）", w_again["already_closed"] is True)
+
+    # 13. 概览
+    section("13. 全局统计")
     _, stats = call("GET", "/stats", expect=200)
     print(json.dumps(stats, ensure_ascii=False, indent=2))
     check("统计中含已签发与作废计数",
-          stats["certificates_issued"] >= 4 and stats["certificates_void"] >= 2
-          and stats["late_reports_after_void"] >= 2)
+          stats["certificates_issued"] >= 5 and stats["certificates_void"] >= 3
+          and stats["late_reports_after_void"] >= 3)
+    check("不存在已关窗但仍有在办批次的中间态",
+          stats["open_batches_in_closed_windows"] == 0)
 
     section("演示完成 ✅")
     print(f"全部 {passed} 项断言通过。运行标识 RUN={RUN}")

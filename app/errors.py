@@ -30,3 +30,16 @@ class NotFoundError(ApiError):
 class ConflictError(ApiError):
     def __init__(self, code: str, message: str, details: list[dict[str, Any]] | None = None) -> None:
         super().__init__(409, code, message, details)
+
+
+class WindowCloseFailedError(ApiError):
+    """停办失败：事务已整体回退，details 明确窗口当前是否还能办证。
+
+    HTTP 500：这是数据库写入等运行期故障，不是业务规则冲突；请求本身没有
+    “半成功”状态，客户端可依据 details.can_issue_certificates 判断窗口状态后重试。
+    """
+
+    def __init__(
+        self, message: str, details: list[dict[str, Any]] | None = None
+    ) -> None:
+        super().__init__(500, "WINDOW_CLOSE_FAILED", message, details)
